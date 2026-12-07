@@ -1,3 +1,5 @@
+"""Run the packaged QA configuration with python -m nmdb_seed."""
+
 import argparse
 import hashlib
 import importlib
@@ -87,7 +89,7 @@ def main() -> int:
     parser.add_argument("--bindings", default=DEFAULT_BINDINGS,
                         help="Python module exporting HANDLERS and SESSIONS (default: nmdb_seed.nmdb_bindings)")
     parser.add_argument("--env-file", type=Path,
-                        help="Load this dotenv file. By default, load the repository .env.local if present.")
+                        help="Override the default .env.local. The EXE checks its folder first, then the checkout root when run from dist.")
     parser.add_argument("--feature", choices=sorted(FEATURES), action="append",
                         help="Select a feature and its prerequisites. Repeat to select several.")
     parser.add_argument("--check-schemas", action="store_true",
@@ -111,6 +113,12 @@ def main() -> int:
                     install_if_missing(DEFAULTS, config_path)
             if args.env_file is None:
                 local_env = home / ".env.local"
+                if (
+                    not local_env.exists()
+                    and home.name.casefold() == "dist"
+                    and (home.parent / "nmdb_seed" / "__main__.py").is_file()
+                ):
+                    local_env = home.parent / ".env.local"
 
         config = json.loads(config_path.read_text(encoding="utf-8-sig"))
         if frozen or args.check_schemas:
@@ -135,9 +143,10 @@ def main() -> int:
                 if (bundle / relative).is_file():
                     install_if_missing(bundle / relative, home / relative)
             if not local_env.is_file():
-                raise ValueError(f"Place the staging environment file at {local_env} and run again.")
+                raise ValueError(f"Missing environment file: {local_env}. Set --env-file to its location.")
         expected_database = None
         if args.env_file is not None or local_env.exists():
+            print(f"Environment file: {local_env}", file=sys.stderr)
             expected_database = load_seed_environment(local_env, config, staging=args.bindings == DEFAULT_BINDINGS)
         bindings = importlib.import_module(args.bindings)
         if expected_database is not None:
@@ -158,82 +167,3 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
-
-
-
-"""Build the Windows QA distribution from the NMDB application checkout."""
-
-import os
-import shutil
-import subprocess
-import sys
-import tempfile
-from importlib.metadata import PackageNotFoundError, version
-from pathlib import Path
-
-SCRIPT_DIR = Path(__file__).resolve().parent
-APP_NAME = "NMDB-QA"
-
-
-def build(script_dir: Path) -> Path:
-    script_dir = script_dir.resolve()
-    root = script_dir.parent if script_dir.name.casefold() == "nmdb_seed" else script_dir
-    seed = root / "nmdb_seed"
-    schemas = root / "app" / "schemas" / "xsd"
-    entry = script_dir / "qa_seed_entry.py"
-    defaults = seed / "defaults.json"
-    inputs = (
-        entry, defaults, seed / "__main__.py", seed / "seed_environment.py",
-        seed / "nmdb_bindings.py", root / "app/core/database.py",
-        schemas / "tech.xsd", schemas / "tact.xsd",
-    )
-    missing = [str(path) for path in inputs if not path.is_file()]
-    if missing:
-        raise FileNotFoundError("Missing build inputs:\n  " + "\n  ".join(missing))
-
-    dist = root / "dist"
-    dist.mkdir(exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="qa-build-", dir=dist) as tmp:
-        work = Path(tmp)
-        data = [(defaults, "nmdb_seed"), (schemas, "app/schemas/xsd")]
-        # Only explicitly distributable application config templates are embedded.
-        for relative in (Path("config.json"), Path("app/config.json")):
-            template = root / (str(relative) + ".example")
-            if template.is_file():
-                staged = work / "resources" / relative
-                staged.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(template, staged)
-                data.append((staged, relative.parent.as_posix()))
-
-        data_args = [arg for source, dest in data for arg in ("--add-data", f"{source}:{dest}")]
-        subprocess.run(
-            [
-                sys.executable, "-m", "PyInstaller", "--onefile", "--console",
-                "--name", APP_NAME, "--paths", str(root),
-                "--distpath", str(work / "out"), "--workpath", str(work / "work"),
-                "--specpath", str(work / "spec"),
-                "--hidden-import", "nmdb_seed.nmdb_bindings",
-                "--collect-submodules", "app.models",
-                "--collect-submodules", "sqlalchemy.dialects.postgresql",
-                "--hidden-import", "psycopg2", "--copy-metadata", "polyfactory",
-                *data_args, str(entry),
-            ],
-            cwd=root, check=True,
-        )
-        exe = work / "out" / f"{APP_NAME}.exe"
-        subprocess.run([str(exe), "--check-schemas", "--config", str(defaults)],
-                       cwd=work, check=True)
-        return exe.replace(dist / exe.name)
-
-
-if __name__ == "__main__":
-    if os.name != "nt":
-        sys.exit("Run this build on Windows using the NMDB application virtual environment.")
-    try:
-        if version("PyInstaller").split(".")[0] != "6":
-            sys.exit("Install PyInstaller 6 in the NMDB application virtual environment.")
-        print(f"Give QA this executable: {build(SCRIPT_DIR)}")
-    except PackageNotFoundError:
-        sys.exit('Install the build dependency: python -m pip install "PyInstaller>=6,<7"')
-    except (OSError, subprocess.CalledProcessError) as exc:
-        sys.exit(f"Build failed: {exc}")
