@@ -1,42 +1,6 @@
-@staticmethod
-def purge_nrd_data(
-    db: Session,
-    current_upload_id: int,
-    xml_files: list[tuple[str, bytes]],
-) -> None:
-    """Clear previous NRD content before full ingestion."""
+"""Select and clear a validated NRD snapshot in the caller's transaction."""
 
-    require_full_upload(xml_files)
-
-    logger.info(
-        "Starting NRD data cleanup for upload_id=%s",
-        current_upload_id,
-    )
-
-    registry = ExportService()
-
-    tables = replacement_tables(
-        registry.technical,
-        registry.tactical,
-        *NRD_DICTIONARY_MODELS,
-        NrdAttachment,
-    )
-
-    clear_previous_nrd(
-        db,
-        NrdUploadLog,
-        current_upload_id,
-        tables,
-    )
-
-    logger.info(
-        "NRD cleanup staged for %s tables",
-        len(tables),
-    )
-
-"""Full NRD replacement helpers."""
-
-from collections.abc import Iterable, Mapping
+from collections.abc import Mapping
 from typing import Any
 
 from lxml import etree
@@ -44,54 +8,159 @@ from sqlalchemy import Table, select
 from sqlalchemy.orm import Session
 from sqlalchemy.sql.ddl import sort_tables
 
+from app.core.error_codes import ErrorCode
+from app.core.exception import DatabaseError, InvalidNrdUploadError
 
-class InvalidNrdUpload(ValueError):
-    """The selected upload operation cannot be applied safely."""
+
+FULL = frozenset({"Dictionaries", "Technical", "Tactical"})
 
 
-def require_full_upload(
-    xml_files: Iterable[tuple[str, bytes]],
-) -> None:
-    """Check all XML members as one upload after XSD validation."""
+def _invalid(detail: str) -> InvalidNrdUploadError:
+    return InvalidNrdUploadError(
+        ErrorCode.INVALID_NRD_UPLOAD,
+        detail=detail,
+    )
 
-    def roots() -> Iterable[etree._Element]:
-        for _, data in xml_files:
-            parser = etree.XMLParser(
-                resolve_entities=False,
-                no_network=True,
-                load_dtd=False,
-                huge_tree=False,
-                remove_blank_text=True,
+
+def _unsafe(detail: str) -> DatabaseError:
+    return DatabaseError(
+        ErrorCode.INGESTION_FAILED,
+        detail=detail,
+    )
+
+
+def _has_entities(
+    section: etree._Element,
+    models: Mapping[str, Any],
+) -> bool:
+    """Check whether a section contains a recognized entity."""
+
+    for item in section:
+        if not isinstance(item.tag, str):
+            continue
+
+        model = models.get(etree.QName(item).localname)
+
+        if model is None or isinstance(model, Mapping):
+            continue
+
+        if (
+            item.findtext(
+                "{*}ObjectId",
+                default="",
+                namespaces={},
             )
+            or ""
+        ).strip():
+            return True
 
-            yield etree.fromstring(data, parser=parser)
-
-    require_full_sections(roots())
+    return False
 
 
-def require_full_sections(
-    roots: Iterable[etree._Element],
-    required: frozenset[str] = frozenset(
-        {"Dictionaries", "Technical", "Tactical"}
-    ),
-) -> None:
-    """Verify that the full NRD upload contains required sections."""
+def replacement_scope(
+    xml_files: list[tuple[str, bytes]],
+    technical: Mapping[str, Any],
+    tactical: Mapping[str, Any],
+    *,
+    raw_xml: bool,
+) -> frozenset[str]:
+    """
+    Determine which NRD sections should be replaced.
 
-    present = {
-        etree.QName(child).localname
-        for root in roots
-        for child in root
-        if isinstance(child.tag, str)
-        and any(
-            isinstance(item.tag, str)
-            for item in child
+    Supported uploads:
+    - Technical XML
+    - Tactical XML
+    - Complete EDB
+    - Combined XML containing all three sections
+    """
+
+    if not xml_files or (raw_xml and len(xml_files) != 1):
+        raise _invalid(
+            "Expected one raw XML file or a nonempty EDB."
         )
+
+    models = {
+        "Technical": technical,
+        "Tactical": tactical,
     }
 
-    if not required or not required.issubset(present):
-        raise InvalidNrdUpload(
-            "The replacement upload is missing a required section."
+    seen: set[str] = set()
+    populated: set[str] = set()
+
+    for _, data in xml_files:
+        for name, section in _sections(data).items():
+            seen.add(name)
+
+            if name == "Dictionaries":
+                ids = section.iterfind(
+                    "*/*/{*}ObjectId",
+                    namespaces={},
+                )
+
+                if any((item.text or "").strip() for item in ids):
+                    populated.add(name)
+
+            elif _has_entities(section, models[name]):
+                populated.add(name)
+
+    # Standalone Technical or Tactical XML
+    if (
+        raw_xml
+        and seen in ({"Technical"}, {"Tactical"})
+        and seen == populated
+    ):
+        return frozenset(seen)
+
+    # Full EDB or combined XML
+    if populated != FULL:
+        missing = ", ".join(sorted(FULL - populated))
+
+        raise _invalid(
+            f"Missing or empty NRD sections: {missing}."
         )
+
+    return FULL
+
+
+def _sections(
+    data: bytes,
+) -> dict[str, etree._Element]:
+    """Parse XML and identify the available NRD sections."""
+
+    parser = etree.XMLParser(
+        resolve_entities=False,
+        no_network=True,
+        load_dtd=False,
+        huge_tree=False,
+    )
+
+    try:
+        root = etree.fromstring(
+            data,
+            parser=parser,
+        )
+    except etree.XMLSyntaxError as exc:
+        raise _invalid(
+            "Invalid XML in replacement upload."
+        ) from exc
+
+    sections: dict[str, etree._Element] = {}
+
+    for child in root:
+        if not isinstance(child.tag, str):
+            continue
+
+        name = etree.QName(child).localname
+
+        if name in FULL:
+            if name in sections:
+                raise _invalid(
+                    f"Repeated {name} section in one XML file."
+                )
+
+            sections[name] = child
+
+    return sections
 
 
 def _table(model: type[Any]) -> Table:
@@ -100,7 +169,7 @@ def _table(model: type[Any]) -> Table:
     table = getattr(model, "__table__", None)
 
     if not isinstance(table, Table):
-        raise InvalidNrdUpload(
+        raise _unsafe(
             "Expected a mapped NRD model."
         )
 
@@ -112,7 +181,10 @@ def replacement_tables(
     tactical: Mapping[str, Any],
     *other_models: type[Any],
 ) -> set[Table]:
-    """Collect NRD entity and relationship tables."""
+    """
+    Collect NRD entity and relation tables
+    from the existing export registries.
+    """
 
     tables = {
         _table(model)
@@ -121,6 +193,7 @@ def replacement_tables(
 
     for registry in (technical, tactical):
         for value in registry.values():
+
             models = (
                 value.values()
                 if isinstance(value, Mapping)
@@ -141,10 +214,11 @@ def clear_previous_nrd(
     current_upload_id: int,
     tables: set[Table],
     *,
+    protected: set[Table] | frozenset[Table] = frozenset(),
     standalone_links: frozenset[Table] = frozenset(),
 ) -> None:
     """
-    Clear previous NRD content before full ingestion.
+    Clear previous NRD content before replacement.
 
     Preserve upload history and the current upload log.
     Delete dependent tables before parent tables.
@@ -157,7 +231,7 @@ def clear_previous_nrd(
         or log in tables
         or not standalone_links.issubset(tables)
     ):
-        raise InvalidNrdUpload(
+        raise _unsafe(
             "Invalid NRD replacement table list."
         )
 
@@ -165,17 +239,31 @@ def clear_previous_nrd(
         current_upload_id is None
         or db.get(upload_log_model, current_upload_id) is None
     ):
-        raise InvalidNrdUpload(
+        raise _unsafe(
             "Create and flush the new upload log first."
         )
 
-    # Verify table ownership before deleting any records.
+    # Protect unrelated sections against shared tables
+    # and declared foreign-key cascades.
+    for table in protected | {log}:
+        if table in tables or any(
+            (fk.ondelete or "").upper()
+            in {"CASCADE", "SET NULL", "SET DEFAULT"}
+            and fk.column.table in tables
+            for fk in table.foreign_keys
+        ):
+            raise _unsafe(
+                f"Replacement could change protected table "
+                f"{table.name}."
+            )
+
+    # Verify table ownership before deleting anything.
     for table in tables:
         if (
             "upload_id" not in table.c
             and table not in standalone_links
         ):
-            raise InvalidNrdUpload(
+            raise _unsafe(
                 f"Unverified ownership for {table.name}."
             )
 
@@ -184,13 +272,16 @@ def clear_previous_nrd(
         log.c.id != current_upload_id
     )
 
-    # Sort tables according to foreign key dependencies.
-    sorted_tables = sort_tables(
-        sorted(tables, key=lambda table: table.fullname)
+    # Resolve foreign-key dependency order.
+    ordered = sort_tables(
+        sorted(
+            tables,
+            key=lambda t: t.fullname,
+        )
     )
 
-    # Delete child records before parent records.
-    for table in reversed(sorted_tables):
+    # Delete child tables before parent tables.
+    for table in reversed(ordered):
         stmt = table.delete()
 
         if "upload_id" in table.c:
@@ -200,15 +291,153 @@ def clear_previous_nrd(
 
         db.execute(stmt)
 
-    # Verify that previous NRD content has been cleared.
-    for table in tables:
-        remaining = db.scalar(
-            select(1)
-            .select_from(table)
-            .limit(1)
+    # Verify cleanup before re-ingestion.
+    if any(
+        db.scalar(
+            select(1).select_from(t).limit(1)
+        ) is not None
+        for t in tables
+    ):
+        raise _unsafe(
+            "Unexpected NRD rows remain after cleanup."
         )
 
-        if remaining is not None:
-            raise InvalidNrdUpload(
-                f"Rows remain in {table.name}."
+
+
+
+    @staticmethod
+    def purge_nrd_data(
+        db: Session,
+        current_upload_id: int,
+        xml_files: list[tuple[str, bytes]],
+        *,
+        raw_xml: bool = False,
+    ) -> None:
+        """
+        Purge previous NRD data based on upload scope.
+
+        Technical XML:
+            Replace Technical entities and relations.
+
+        Tactical XML:
+            Replace Tactical entities and relations.
+
+        Full EDB:
+            Replace Technical, Tactical, dictionaries
+            and attachments.
+        """
+
+        registry = ExportService()
+
+        scope = replacement_scope(
+            xml_files,
+            registry.technical,
+            registry.tactical,
+            raw_xml=raw_xml,
+        )
+
+        # Technical entities and Technical relations
+        tech = replacement_tables(
+            registry.technical,
+            {},
+        )
+
+        # Tactical entities and Tactical relations
+        tact = replacement_tables(
+            {},
+            registry.tactical,
+        )
+
+        # Dictionaries and attachments
+        extras = replacement_tables(
+            {},
+            {},
+            *NRD_DICTIONARY_MODELS,
+            NrdAttachment,
+        )
+
+        if scope == {"Technical"}:
+            tables = tech
+            protected = tact | extras
+
+        elif scope == {"Tactical"}:
+            tables = tact
+            protected = tech | extras
+
+        elif scope == FULL:
+            tables = tech | tact | extras
+            protected = set()
+
+        else:
+            raise InvalidNrdUploadError(
+                ErrorCode.INVALID_NRD_UPLOAD
             )
+
+        clear_previous_nrd(
+            db,
+            NrdUploadLog,
+            current_upload_id,
+            tables,
+            protected=protected,
+        )
+
+
+-----
+        db.add(upload_log)
+        db.flush()
+
+        ingestion_counts: dict[str, int] = {}
+
+        if is_valid:
+
+            if deletion_mode == EntityDeletionMode.MISSING_RECORD:
+                NrdIngestionService.purge_nrd_data(
+                    db,
+                    upload_log.id,
+                    [(xml_filename, xml_bytes)],
+                    raw_xml=True,
+                )
+
+            ingestion_counts = ingest_xml(
+                xml_bytes,
+                upload_log,
+                db,
+                deletion_mode,
+            )
+
+        upload_log.processed_at = datetime.now(UTC)
+
+
+----
+        db.add(upload_log)
+        db.flush()
+
+        ingestion_counts: dict[str, int] = {}
+
+        if metadata["overall_is_valid"]:
+
+            if deletion_mode == EntityDeletionMode.MISSING_RECORD:
+                NrdIngestionService.purge_nrd_data(
+                    db,
+                    upload_log.id,
+                    xml_files,
+                    raw_xml=False,
+                )
+
+            for _, xml_bytes in xml_files:
+                counts = ingest_xml(
+                    xml_bytes,
+                    upload_log,
+                    db,
+                    deletion_mode,
+                )
+
+                for tag, count in counts.items():
+                    ingestion_counts[tag] = (
+                        ingestion_counts.get(tag, 0) + count
+                    )
+
+
+----- 
+
+
