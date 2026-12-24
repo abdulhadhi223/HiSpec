@@ -1,211 +1,227 @@
-"""Select and clear a validated NRD snapshot in the caller's transaction."""
-
-from collections.abc import Mapping
-from typing import Any
-
-from lxml import etree
-from sqlalchemy import Table, select
-from sqlalchemy.orm import Session
-from sqlalchemy.sql.ddl import sort_tables
-
-from app.core.error_codes import ErrorCode
-from app.core.exception import DatabaseError, InvalidNrdUploadError
-
-
-FULL = frozenset({"Dictionaries", "Technical", "Tactical"})
-
-
-def _invalid(detail: str) -> InvalidNrdUploadError:
-    return InvalidNrdUploadError(
-        ErrorCode.INVALID_NRD_UPLOAD,
-        detail=detail,
-    )
-
-
-def _unsafe(detail: str) -> DatabaseError:
-    return DatabaseError(
-        ErrorCode.INGESTION_FAILED,
-        detail=detail,
-    )
-
-
-def _has_entities(
-    section: etree._Element,
-    models: Mapping[str, Any],
-) -> bool:
-    """Check whether a section contains a recognized entity."""
-
-    for item in section:
-        if not isinstance(item.tag, str):
-            continue
-
-        model = models.get(etree.QName(item).localname)
-
-        if model is None or isinstance(model, Mapping):
-            continue
-
-        if (
-            item.findtext(
-                "{*}ObjectId",
-                default="",
-                namespaces={},
-            )
-            or ""
-        ).strip():
-            return True
-
-    return False
-
-
-def replacement_scope(
-    xml_files: list[tuple[str, bytes]],
-    technical: Mapping[str, Any],
-    tactical: Mapping[str, Any],
-    *,
-    raw_xml: bool,
-) -> frozenset[str]:
+def _owners(log: Table) -> dict[Table, ForeignKey]:
     """
-    Determine which NRD sections should be replaced.
-
-    Supported uploads:
-    - Technical XML
-    - Tactical XML
-    - Complete EDB
-    - Combined XML containing all three sections
+    Discover explicitly configured parent-child
+    ownership relationships from SQLAlchemy metadata.
     """
 
-    if not xml_files or (raw_xml and len(xml_files) != 1):
-        raise _invalid(
-            "Expected one raw XML file or a nonempty EDB."
-        )
+    owners: dict[Table, ForeignKey] = {}
 
-    models = {
-        "Technical": technical,
-        "Tactical": tactical,
-    }
+    for child in log.metadata.tables.values():
+        for fk in child.foreign_keys:
 
-    seen: set[str] = set()
-    populated: set[str] = set()
+            if fk.info.get("nrd_owned") is not True:
+                continue
 
-    for _, data in xml_files:
-        for name, section in _sections(data).items():
-            seen.add(name)
-
-            if name == "Dictionaries":
-                ids = section.iterfind(
-                    "*/*/{*}ObjectId",
-                    namespaces={},
+            if (
+                child in owners
+                or fk.constraint is None
+                or len(fk.constraint.elements) != 1
+            ):
+                raise _unsafe(
+                    f"Expected one simple ownership FK "
+                    f"on {child.fullname}."
                 )
 
-                if any((item.text or "").strip() for item in ids):
-                    populated.add(name)
+            owners[child] = fk
 
-            elif _has_entities(section, models[name]):
-                populated.add(name)
+    return owners
 
-    # Standalone Technical or Tactical XML
-    if (
-        raw_xml
-        and seen in ({"Technical"}, {"Tactical"})
-        and seen == populated
-    ):
-        return frozenset(seen)
 
-    # Full EDB or combined XML
-    if populated != FULL:
-        missing = ", ".join(sorted(FULL - populated))
+def _ordered_tables(
+    roots: set[Table],
+    owners: dict[Table, ForeignKey],
+    forbidden: set[Table],
+) -> tuple[Table, ...]:
+    """
+    Discover nested child tables and determine
+    their foreign-key dependency order.
+    """
 
-        raise _invalid(
-            f"Missing or empty NRD sections: {missing}."
+    selected = roots.copy()
+
+    while True:
+        added = {
+            child
+            for child, fk in owners.items()
+            if fk.column.table in selected
+        } - selected
+
+        if not added:
+            break
+
+        selected.update(added)
+
+    if selected & forbidden:
+        raise _unsafe(
+            "NRD ownership crosses the protected upload scope."
         )
 
-    return FULL
+    graph: TopologicalSorter[Table] = TopologicalSorter()
 
+    for table in sorted(selected, key=lambda t: t.fullname):
 
-def _sections(
-    data: bytes,
-) -> dict[str, etree._Element]:
-    """Parse XML and identify the available NRD sections."""
+        parents = {
+            fk.column.table
+            for fk in table.foreign_keys
+        } & selected
 
-    parser = etree.XMLParser(
-        resolve_entities=False,
-        no_network=True,
-        load_dtd=False,
-        huge_tree=False,
-    )
+        graph.add(
+            table,
+            *sorted(
+                parents,
+                key=lambda t: t.fullname,
+            ),
+        )
 
     try:
-        root = etree.fromstring(
-            data,
-            parser=parser,
-        )
-    except etree.XMLSyntaxError as exc:
-        raise _invalid(
-            "Invalid XML in replacement upload."
+        return tuple(graph.static_order())
+
+    except CycleError as exc:
+        raise _unsafe(
+            "Cyclic NRD foreign keys require explicit handling."
         ) from exc
 
-    sections: dict[str, etree._Element] = {}
 
-    for child in root:
-        if not isinstance(child.tag, str):
-            continue
 
-        name = etree.QName(child).localname
 
-        if name in FULL:
-            if name in sections:
-                raise _invalid(
-                    f"Repeated {name} section in one XML file."
+def _delete_plan(
+    log: Table,
+    current_upload_id: int,
+    roots: set[Table],
+    forbidden: set[Table],
+) -> dict[Table, ColumnElement[bool]]:
+    """
+    Generate deletion filters for parent
+    and nested child tables.
+    """
+
+    owners = _owners(log)
+
+    ordered = _ordered_tables(
+        roots,
+        owners,
+        forbidden,
+    )
+
+    old_ids = select(log.c.id).where(
+        log.c.id != current_upload_id
+    )
+
+    plan: dict[Table, ColumnElement[bool]] = {}
+
+    for table in ordered:
+
+        fk = owners.get(table)
+
+        # Root entities identified by upload_id
+        if fk is None:
+
+            if "upload_id" not in table.c:
+                raise _unsafe(
+                    f"No approved ownership path "
+                    f"for {table.fullname}."
                 )
 
-            sections[name] = child
+            plan[table] = table.c.upload_id.in_(old_ids)
 
-    return sections
+            continue
 
+        # Nested child entities
+        parent = fk.column.table
 
-def _table(model: type[Any]) -> Table:
-    """Return the SQLAlchemy table associated with an ORM model."""
+        if parent not in plan:
+            raise _unsafe(
+                f"Owner of {table.fullname} "
+                f"is outside this replacement."
+            )
 
-    table = getattr(model, "__table__", None)
-
-    if not isinstance(table, Table):
-        raise _unsafe(
-            "Expected a mapped NRD model."
+        parent_keys = select(fk.column).where(
+            plan[parent]
         )
 
-    return table
+        predicate: ColumnElement[bool] = (
+            fk.parent.in_(parent_keys)
+        )
 
-
-def replacement_tables(
-    technical: Mapping[str, Any],
-    tactical: Mapping[str, Any],
-    *other_models: type[Any],
-) -> set[Table]:
-    """
-    Collect NRD entity and relation tables
-    from the existing export registries.
-    """
-
-    tables = {
-        _table(model)
-        for model in other_models
-    }
-
-    for registry in (technical, tactical):
-        for value in registry.values():
-
-            models = (
-                value.values()
-                if isinstance(value, Mapping)
-                else (value,)
+        # Additional ownership verification
+        # when the child also has upload_id
+        if "upload_id" in table.c:
+            predicate = (
+                predicate
+                & table.c.upload_id.in_(old_ids)
             )
 
-            tables.update(
-                _table(model)
-                for model in models
+        plan[table] = predicate
+
+    return plan
+
+
+
+def _check_delete_actions(
+    db: Session,
+    plan: dict[Table, ColumnElement[bool]],
+) -> None:
+    """
+    Prevent database-driven modifications to
+    unselected or partially selected tables.
+    """
+
+    conn = db.connection()
+
+    if conn.dialect.name != "postgresql":
+        raise _unsafe(
+            "This NRD replacement requires "
+            "PostgreSQL foreign key checks."
+        )
+
+    preparer = conn.dialect.identifier_preparer
+
+    names: dict[str, Table] = {}
+
+    for table in plan:
+
+        schema = conn.schema_for_object(table)
+
+        name = preparer.format_table(
+            table,
+            use_schema=False,
+        )
+
+        if schema is not None:
+            name = (
+                f"{preparer.quote_schema(schema)}."
+                f"{name}"
             )
 
-    return tables
+        names[name] = table
+
+    for key, child_name in conn.execute(
+        _MUTATING_FKS,
+        {"tables": list(names)},
+    ):
+
+        if key is None:
+            raise _unsafe(
+                f"Database delete action could change "
+                f"unselected table {child_name}."
+            )
+
+        table = names[key]
+
+        outside = (
+            select(1)
+            .select_from(table)
+            .where(plan[table].is_not(True))
+            .limit(1)
+        )
+
+        if db.scalar(outside) is not None:
+            raise _unsafe(
+                f"Database delete action could change "
+                f"retained rows in {child_name}."
+            )
+
+
 
 
 def clear_previous_nrd(
@@ -218,226 +234,73 @@ def clear_previous_nrd(
     standalone_links: frozenset[Table] = frozenset(),
 ) -> None:
     """
-    Clear previous NRD content before replacement.
+    Clear previous NRD content dynamically.
 
-    Preserve upload history and the current upload log.
-    Delete dependent tables before parent tables.
+    Discover owned child entities.
+    Resolve foreign-key dependencies.
+    Delete child records before parent records.
+    Preserve upload history.
     """
 
     log = _table(upload_log_model)
 
-    if (
-        not tables
-        or log in tables
-        or not standalone_links.issubset(tables)
+    if not tables or any(
+        t.metadata is not log.metadata
+        for t in tables
     ):
         raise _unsafe(
-            "Invalid NRD replacement table list."
+            "Select NRD roots from the upload log's "
+            "SQLAlchemy metadata."
+        )
+
+    if standalone_links:
+        raise _unsafe(
+            "Use ownership FKs for link rows. "
+            "Unfiltered deletes are disabled."
         )
 
     if (
         current_upload_id is None
-        or db.get(upload_log_model, current_upload_id) is None
+        or db.get(
+            upload_log_model,
+            current_upload_id,
+        ) is None
     ):
         raise _unsafe(
             "Create and flush the new upload log first."
         )
 
-    # Protect unrelated sections against shared tables
-    # and declared foreign-key cascades.
-    for table in protected | {log}:
-        if table in tables or any(
-            (fk.ondelete or "").upper()
-            in {"CASCADE", "SET NULL", "SET DEFAULT"}
-            and fk.column.table in tables
-            for fk in table.foreign_keys
-        ):
-            raise _unsafe(
-                f"Replacement could change protected table "
-                f"{table.name}."
-            )
-
-    # Verify table ownership before deleting anything.
-    for table in tables:
-        if (
-            "upload_id" not in table.c
-            and table not in standalone_links
-        ):
-            raise _unsafe(
-                f"Unverified ownership for {table.name}."
-            )
-
-    # Select all previous upload IDs.
-    old_ids = select(log.c.id).where(
-        log.c.id != current_upload_id
+    # Discover entities and build deletion conditions
+    plan = _delete_plan(
+        log,
+        current_upload_id,
+        tables,
+        set(protected) | {log},
     )
 
-    # Resolve foreign-key dependency order.
-    ordered = sort_tables(
-        sorted(
-            tables,
-            key=lambda t: t.fullname,
+    # Verify PostgreSQL cascade dependencies
+    _check_delete_actions(db, plan)
+
+    # Delete deepest child records first
+    for table in reversed(plan):
+
+        db.execute(
+            table.delete().where(
+                plan[table]
+            )
         )
-    )
 
-    # Delete child tables before parent tables.
-    for table in reversed(ordered):
-        stmt = table.delete()
-
-        if "upload_id" in table.c:
-            stmt = stmt.where(
-                table.c.upload_id.in_(old_ids)
-            )
-
-        db.execute(stmt)
-
-    # Verify cleanup before re-ingestion.
+    # Verify the selected root tables are cleared
     if any(
         db.scalar(
-            select(1).select_from(t).limit(1)
+            select(1)
+            .select_from(t)
+            .limit(1)
         ) is not None
         for t in tables
     ):
         raise _unsafe(
-            "Unexpected NRD rows remain after cleanup."
+            "Unexpected rows remain in a replacement root."
         )
-
-
-
-
-    @staticmethod
-    def purge_nrd_data(
-        db: Session,
-        current_upload_id: int,
-        xml_files: list[tuple[str, bytes]],
-        *,
-        raw_xml: bool = False,
-    ) -> None:
-        """
-        Purge previous NRD data based on upload scope.
-
-        Technical XML:
-            Replace Technical entities and relations.
-
-        Tactical XML:
-            Replace Tactical entities and relations.
-
-        Full EDB:
-            Replace Technical, Tactical, dictionaries
-            and attachments.
-        """
-
-        registry = ExportService()
-
-        scope = replacement_scope(
-            xml_files,
-            registry.technical,
-            registry.tactical,
-            raw_xml=raw_xml,
-        )
-
-        # Technical entities and Technical relations
-        tech = replacement_tables(
-            registry.technical,
-            {},
-        )
-
-        # Tactical entities and Tactical relations
-        tact = replacement_tables(
-            {},
-            registry.tactical,
-        )
-
-        # Dictionaries and attachments
-        extras = replacement_tables(
-            {},
-            {},
-            *NRD_DICTIONARY_MODELS,
-            NrdAttachment,
-        )
-
-        if scope == {"Technical"}:
-            tables = tech
-            protected = tact | extras
-
-        elif scope == {"Tactical"}:
-            tables = tact
-            protected = tech | extras
-
-        elif scope == FULL:
-            tables = tech | tact | extras
-            protected = set()
-
-        else:
-            raise InvalidNrdUploadError(
-                ErrorCode.INVALID_NRD_UPLOAD
-            )
-
-        clear_previous_nrd(
-            db,
-            NrdUploadLog,
-            current_upload_id,
-            tables,
-            protected=protected,
-        )
-
-
------
-        db.add(upload_log)
-        db.flush()
-
-        ingestion_counts: dict[str, int] = {}
-
-        if is_valid:
-
-            if deletion_mode == EntityDeletionMode.MISSING_RECORD:
-                NrdIngestionService.purge_nrd_data(
-                    db,
-                    upload_log.id,
-                    [(xml_filename, xml_bytes)],
-                    raw_xml=True,
-                )
-
-            ingestion_counts = ingest_xml(
-                xml_bytes,
-                upload_log,
-                db,
-                deletion_mode,
-            )
-
-        upload_log.processed_at = datetime.now(UTC)
-
-
-----
-        db.add(upload_log)
-        db.flush()
-
-        ingestion_counts: dict[str, int] = {}
-
-        if metadata["overall_is_valid"]:
-
-            if deletion_mode == EntityDeletionMode.MISSING_RECORD:
-                NrdIngestionService.purge_nrd_data(
-                    db,
-                    upload_log.id,
-                    xml_files,
-                    raw_xml=False,
-                )
-
-            for _, xml_bytes in xml_files:
-                counts = ingest_xml(
-                    xml_bytes,
-                    upload_log,
-                    db,
-                    deletion_mode,
-                )
-
-                for tag, count in counts.items():
-                    ingestion_counts[tag] = (
-                        ingestion_counts.get(tag, 0) + count
-                    )
-
-
------ 
 
 
