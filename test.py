@@ -1,16 +1,20 @@
-"""NRD deletion policy. The caller owns the transaction."""
+"""NRD deletion policy. The caller validates the XML and owns the transaction."""
 
+import logging
 from collections.abc import Iterable, Mapping
 from typing import Any
 
 from lxml import etree
-from sqlalchemy import Table, inspect, or_, select, text
+from sqlalchemy import Integer, Table, inspect, or_, select, text
 from sqlalchemy.orm import Session
 
 from app.core.enum import EntityDeletionMode as Mode
 from app.core.error_codes import ErrorCode
 from app.core.exception import InvalidNrdUploadError
 from app.models.nrd import nrd_technical_models as tech
+
+
+logger = logging.getLogger(__name__)
 
 
 def invalid(message: str) -> InvalidNrdUploadError:
@@ -22,6 +26,7 @@ def invalid(message: str) -> InvalidNrdUploadError:
 
 def lock_upload(db: Session) -> None:
     """Prevent concurrent NRD ingestion transactions."""
+
     db.execute(
         text("SELECT pg_advisory_xact_lock(72810, 726)")
     )
@@ -32,7 +37,7 @@ def content_tables(
     log: Table,
     *extra: type[Any],
 ) -> set[Table]:
-    """Collect NRD content models and owned child tables."""
+    """Collect approved NRD models and their owned children."""
 
     pending: list[Any] = [
         *extra,
@@ -84,7 +89,7 @@ def has_data(
     db: Session,
     tables: set[Table],
 ) -> bool:
-    """Check whether existing NRD content is available."""
+    """Check whether NRD data already exists."""
 
     checks = [
         select(1).select_from(table).exists()
@@ -100,7 +105,7 @@ def purge_nrd_data(
     db: Session,
     tables: set[Table],
 ) -> None:
-    """Clear approved NRD content for a complete EDB."""
+    """Clear approved NRD content for a full EDB upload."""
 
     conn = db.connection()
     quote = conn.dialect.identifier_preparer
@@ -137,6 +142,8 @@ def _field(
     el: etree._Element,
     name: str,
 ) -> str:
+    """Read a direct XML child field."""
+
     child = el.find(
         "{*}" + name,
         namespaces={},
@@ -150,6 +157,8 @@ def _field(
 
 
 def parse_root(data: bytes) -> etree._Element:
+    """Parse an NRD XML document."""
+
     parser = etree.XMLParser(
         resolve_entities=False,
         no_network=True,
@@ -162,6 +171,7 @@ def parse_root(data: bytes) -> etree._Element:
             data,
             parser=parser,
         )
+
     except etree.XMLSyntaxError as exc:
         raise invalid("Invalid NRD XML.") from exc
 
@@ -191,7 +201,7 @@ def check_snapshot(
     registry: Any,
     is_edb: bool,
 ) -> set[str]:
-    """Validate the replacement scope before deletion."""
+    """Validate the replacement scope."""
 
     groups = {
         "Technical": registry.technical,
@@ -231,6 +241,7 @@ def check_snapshot(
                     for group in section
                     for entry in group
                 ]
+
             else:
                 entities = [
                     el
@@ -278,7 +289,7 @@ def _delete_modes(
     rows: list[Any],
     upload_id: int,
 ) -> None:
-    """Remove EM modes owned by deleted radar entities."""
+    """Delete EM modes owned by removed radar entities."""
 
     classes = {
         row.id
@@ -333,7 +344,7 @@ def _protect_references(
     db: Session,
     protected: set[Table],
 ) -> None:
-    """Protect entities belonging to the other section."""
+    """Protect records belonging to another NRD section."""
 
     for row in db.deleted:
         if row.__table__ in protected:
@@ -369,6 +380,8 @@ def _remove_targets(
     upload_id: int,
     protected: set[Table],
 ) -> None:
+    """Delete eligible entities and their owned children."""
+
     if any(
         row.upload_id == upload_id
         for row in targets
@@ -389,9 +402,269 @@ def _remove_targets(
             db.delete(row)
 
         if protected and targets:
-            _protect_references(db, protected)
+            _protect_references(
+                db,
+                protected,
+            )
 
     db.flush()
+
+
+# -----------------------------------------------------
+# NEW: Active link validation
+# -----------------------------------------------------
+
+
+def _string(value: Any) -> str:
+    """Normalize enum and database field values."""
+
+    value = getattr(
+        value,
+        "value",
+        value,
+    )
+
+    return (
+        ""
+        if value is None
+        else str(value).strip()
+    )
+
+
+def _xml_references(
+    files: list[tuple[str, bytes]],
+) -> Iterable[tuple[str, str, str]]:
+    """Find active source and destination references in XML."""
+
+    for _, data in files:
+        root = parse_root(data)
+
+        for node in root.iter(
+            "{*}SourceId",
+            "{*}DestinationId",
+        ):
+            link = node.getparent()
+
+            if link is None:
+                continue
+
+            if _field(
+                link,
+                "ToBeRemoved",
+            ).upper() in {"TRUE", "1"}:
+                continue
+
+            end = etree.QName(node).localname
+
+            kind = _field(
+                link,
+                end.removesuffix("Id") + "Class",
+            )
+
+            label = (
+                f"{etree.QName(link).localname}."
+                f"{end}"
+            )
+
+            yield (
+                _string(node.text),
+                kind,
+                label,
+            )
+
+
+def _stored_references(
+    db: Session,
+    tag: str,
+    model: Any,
+    keys: list[str],
+) -> Iterable[tuple[str, str, str]]:
+    """Find active references already stored in the database."""
+
+    fields = model.__table__.info.get(
+        "nrd_link_fields",
+        {},
+    )
+
+    def column(name: str) -> Any:
+        return getattr(
+            model,
+            fields.get(name, name),
+            None,
+        )
+
+    source = column("source_id")
+    destination = column("destination_id")
+
+    # Protect records when endpoint columns cannot
+    # be matched safely to XML ObjectIds.
+    if any(
+        col is None
+        or isinstance(
+            getattr(col, "type", None),
+            Integer,
+        )
+        for col in (source, destination)
+    ):
+        if db.scalar(
+            select(1)
+            .select_from(model)
+            .limit(1)
+        ):
+            for key in keys:
+                yield (
+                    key,
+                    "",
+                    f"{tag} (unmapped link endpoints)",
+                )
+
+        return
+
+    columns = (
+        source,
+        column("source_class"),
+        destination,
+        column("destination_class"),
+        column("to_be_removed"),
+    )
+
+    # Query matching IDs in batches.
+    for offset in range(0, len(keys), 1000):
+        chunk = keys[offset : offset + 1000]
+
+        stmt = select(*columns).where(
+            or_(
+                source.in_(chunk),
+                destination.in_(chunk),
+            )
+        )
+
+        for src, sc, dst, dc, removed in db.execute(stmt):
+
+            # Ignore inactive links.
+            if _string(removed).upper() in {
+                "TRUE",
+                "1",
+            }:
+                continue
+
+            yield (
+                _string(src),
+                _string(sc),
+                f"{tag}.SourceId",
+            )
+
+            yield (
+                _string(dst),
+                _string(dc),
+                f"{tag}.DestinationId",
+            )
+
+
+def _references(
+    db: Session,
+    registry: Any,
+    files: list[tuple[str, bytes]],
+    keys: list[str],
+) -> Iterable[tuple[str, str, str]]:
+    """Collect active XML and database references."""
+
+    # Check incoming XML files.
+    yield from _xml_references(files)
+
+    # Check all registered Technical and Tactical links.
+    for group in (
+        registry.technical,
+        registry.tactical,
+    ):
+        for relations in group.values():
+            if isinstance(relations, Mapping):
+                for tag, model in relations.items():
+                    yield from _stored_references(
+                        db,
+                        tag,
+                        model,
+                        keys,
+                    )
+
+
+def _unlinked_targets(
+    db: Session,
+    targets: list[Any],
+    upload_id: int,
+    registry: Any,
+    files: list[tuple[str, bytes]],
+) -> list[Any]:
+    """
+    Filter entities selected for deletion.
+
+    Keep entities referenced by active links.
+    Log one warning per skipped entity.
+    """
+
+    by_id: dict[str, list[Any]] = {}
+
+    for row in targets:
+        by_id.setdefault(
+            _string(row.object_id),
+            [],
+        ).append(row)
+
+    keys = list(by_id)
+
+    # Map XML entity class names to ORM models.
+    kinds = {
+        tag.casefold(): model
+        for group in (
+            registry.technical,
+            registry.tactical,
+        )
+        for tag, model in group.items()
+        if not isinstance(model, Mapping)
+    }
+
+    blocked: dict[int, str] = {}
+
+    for key, kind, reference in _references(
+        db,
+        registry,
+        files,
+        keys,
+    ):
+        model = kinds.get(kind.casefold())
+
+        for row in by_id.get(key, []):
+            if model is None or isinstance(row, model):
+                blocked.setdefault(
+                    id(row),
+                    reference,
+                )
+
+    allowed: list[Any] = []
+
+    for row in targets:
+        reason = blocked.get(id(row))
+
+        if reason is None:
+            allowed.append(row)
+
+        else:
+            logger.warning(
+                "Skipped NRD deletion "
+                "upload_id=%s model=%s "
+                "object_id=%r reference=%r",
+                upload_id,
+                type(row).__name__,
+                row.object_id,
+                reason,
+            )
+
+    return allowed
+
+
+# -----------------------------------------------------
+# Entity deletion processing
+# -----------------------------------------------------
 
 
 class Changes:
@@ -401,6 +674,7 @@ class Changes:
         self,
         mode: Mode | None,
     ) -> None:
+
         self.mode = mode
 
         self.ids: dict[
@@ -445,16 +719,19 @@ class Changes:
                 "ToBeRemoved",
             ).upper() in {"TRUE", "1"}
 
-            # Subsequent ingestion with explicit deletion.
-            if self.mode == Mode.TO_BE_REMOVED and marked:
+            # Collect explicitly marked ObjectIds.
+            if (
+                self.mode == Mode.TO_BE_REMOVED
+                and marked
+            ):
                 ids.add(key)
                 continue
 
-            # Single XML snapshot comparison.
+            # Collect incoming ObjectIds for comparison.
             if self.mode == Mode.MISSING_RECORD:
                 ids.add(key)
 
-            # Normal ingestion, including first upload.
+            # Continue with the existing upsert handler.
             yield el
 
     def finish(
@@ -462,18 +739,29 @@ class Changes:
         db: Session,
         upload_id: int,
         protected: set[Table],
+        *,
+        registry: Any,
+        files: list[tuple[str, bytes]],
     ) -> None:
+        """Apply deletions after all entities and links are processed."""
 
         db.flush()
 
+        # First ingestion or fresh full EDB replacement.
         if self.mode is None:
             return
 
         targets: list[Any] = []
 
-        for (model, dictionary_id), ids in self.ids.items():
+        for (
+            model,
+            dictionary_id,
+        ), ids in self.ids.items():
 
-            if not ids and self.mode == Mode.TO_BE_REMOVED:
+            if (
+                not ids
+                and self.mode == Mode.TO_BE_REMOVED
+            ):
                 continue
 
             scope = model.upload_id.is_not(None)
@@ -484,6 +772,7 @@ class Changes:
                     == dictionary_id
                 )
 
+            # Missing-record comparison.
             if self.mode == Mode.MISSING_RECORD:
                 stored = set(
                     db.scalars(
@@ -492,13 +781,15 @@ class Changes:
                     )
                 )
 
-                if None in stored or not ids.issubset(stored):
+                if (
+                    None in stored
+                    or not ids.issubset(stored)
+                ):
                     raise invalid(
                         "An incoming ObjectId "
                         "was not ingested."
                     )
 
-                # Core missing-record comparison.
                 ids = stored - ids
 
             keys = list(ids)
@@ -517,6 +808,20 @@ class Changes:
                     )
                 )
 
+        # NEW: Skip parents with active links.
+        if (
+            self.mode == Mode.TO_BE_REMOVED
+            and targets
+        ):
+            targets = _unlinked_targets(
+                db,
+                targets,
+                upload_id,
+                registry,
+                files,
+            )
+
+        # Delete only eligible entities.
         _remove_targets(
             db,
             targets,
@@ -525,42 +830,9 @@ class Changes:
         )
 
 
-def _protected(
-    registry: Any,
-    extra: tuple[type[Any], ...],
-    sections: set[str],
-) -> set[Table]:
-
-    protected: set[Table] = set()
-
-    if sections in (
-        {"Technical"},
-        {"Tactical"},
-    ):
-        other = (
-            registry.tactical
-            if "Technical" in sections
-            else registry.technical
-        )
-
-        protected.update(
-            model.__table__
-            for model in extra
-        )
-
-        for item in other.values():
-            models = (
-                item.values()
-                if isinstance(item, Mapping)
-                else [item]
-            )
-
-            protected.update(
-                model.__table__
-                for model in models
-            )
-
-    return protected
+# -----------------------------------------------------
+# Main ingestion entry point
+# -----------------------------------------------------
 
 
 def ingest_validated(
@@ -574,7 +846,7 @@ def ingest_validated(
     extra: tuple[type[Any], ...],
     ingest: Any,
 ) -> dict[str, int]:
-    """Process a validated and flushed upload."""
+    """Process a validated NRD upload."""
 
     if (
         not files
@@ -582,7 +854,8 @@ def ingest_validated(
         or not upload_log.is_valid
     ):
         raise invalid(
-            "Expected one valid XML or a validated EDB."
+            "Expected one valid XML "
+            "or a validated EDB."
         )
 
     sections = (
@@ -601,23 +874,26 @@ def ingest_validated(
         *extra,
     )
 
-    # Check once before processing any XML.
+    # Determine first ingestion once per upload.
     existing = has_data(db, tables)
 
     # Full EDB replacement.
     if is_edb and mode == Mode.MISSING_RECORD:
         if existing:
-            purge_nrd_data(db, tables)
+            purge_nrd_data(
+                db,
+                tables,
+            )
 
         existing = False
 
-    # First ingestion or fresh EDB replacement.
     changes = Changes(
         mode if existing else None
     )
 
     totals: dict[str, int] = {}
 
+    # Process all XML files before applying deletion.
     for _, data in files:
         counts = ingest(
             data,
@@ -650,303 +926,52 @@ def ingest_validated(
         else set()
     )
 
+    # UPDATED: Pass registry and files for active link checks.
     changes.finish(
         db,
         upload_log.id,
         protected,
+        registry=registry,
+        files=files,
     )
 
     return totals
 
 
------
-    counts: dict[str, int] = {}
+def _protected(
+    registry: Any,
+    extra: tuple[type[Any], ...],
+    sections: set[str],
+) -> set[Table]:
+    """Identify tables belonging to the other NRD section."""
 
-    for tag, handler, model in mappings:
-        elements = _fa(technical, tag)
+    protected: set[Table] = set()
 
-        for el in changes.rows(
-            "Technical",
-            model,
-            elements,
-        ):
-            handler(db, el, upload_id)
-
-            counts[tag] = counts.get(tag, 0) + 1
-
-    rel_el = _f(
-        technical,
-        "TechnicalRelations",
-    )
-
-    if rel_el is not None:
-        rel_count = ingest_technical_relations(
-            db,
-            rel_el,
-            upload_id,
-        )
-
-        counts["TechnicalRelations"] = rel_count
-
-    return counts
------
-    counts: dict[str, int] = {}
-
-    for tag, handler, model in mappings:
-        elements = _fa(tactical, tag)
-
-        for el in changes.rows(
-            "Tactical",
-            model,
-            elements,
-        ):
-            handler(db, el, upload_id)
-
-            counts[tag] = counts.get(tag, 0) + 1
-
-    rel_el = _f(
-        tactical,
-        "TacticalRelations",
-    )
-
-    if rel_el is not None:
-        rel_count = ingest_tactical_relations(
-            db,
-            rel_el,
-            upload_id,
-        )
-
-        counts["TacticalRelations"] = rel_count
-
-    return counts
------
-def ingest_dictionaries(
-    root: etree._Element,
-    upload_id: int,
-    db: Session,
-    changes: Changes,
-) -> dict[str, int]:
-
-    section = _f(root, "Dictionaries")
-
-    counts: dict[str, int] = {}
-
-    if section is None:
-        return counts
-
-    for group in section:
-        if not isinstance(group.tag, str):
-            continue
-
-        tag = _ln(group)
-
-        version = parse_version(
-            _t(_f(group, "Version"))
-        )
-
-        name = _t(_f(group, "Name"))
-
-        dtype = upsert_dict_type(
-            db,
-            upload_id,
-            tag,
-            version,
-            name,
-        )
-
-        if dtype.id is None:
-            db.flush()
-
-        entries = [
-            el
-            for el in group
-            if isinstance(el.tag, str)
-            and _ln(el) not in ("Name", "Version")
-        ]
-
-        for el in changes.rows(
-            "Dictionaries",
-            NrdDictionaryEntry,
-            entries,
-            dtype.id,
-        ):
-            entry = upsert_dictionary_entry(
-                db,
-                dtype.id,
-                upload_id,
-                el,
-            )
-
-            db.add(entry)
-
-            counts[tag] = counts.get(tag, 0) + 1
-
-    return counts
-
------
-def _ingest_document(
-    xml_bytes: bytes,
-    upload_log: tech.NrdUploadLog,
-    db: Session,
-    changes: Changes,
-) -> dict[str, int]:
-
-    root = parse_root(xml_bytes)
-
-    counts: dict[str, int] = {}
-
-    for handler in (
-        ingest_dictionaries,
-        ingest_technical,
-        ingest_tactical,
+    if sections in (
+        {"Technical"},
+        {"Tactical"},
     ):
-        result = handler(
-            root,
-            upload_log.id,
-            db,
-            changes,
+        other = (
+            registry.tactical
+            if "Technical" in sections
+            else registry.technical
         )
 
-        for tag, count in result.items():
-            counts[tag] = (
-                counts.get(tag, 0) + count
-            )
-
-    return counts
-
-
-def ingest_files(
-    db: Session,
-    upload_log: tech.NrdUploadLog,
-    xml_files: list[tuple[str, bytes]],
-    deletion_mode: EntityDeletionMode,
-    *,
-    is_edb: bool,
-) -> dict[str, int]:
-
-    return ingest_validated(
-        db,
-        upload_log,
-        xml_files,
-        deletion_mode,
-        is_edb=is_edb,
-        registry=ExportService(),
-        extra=(
-            NrdDictionaryType,
-            NrdDictionaryEntry,
-            NrdAttachment,
-        ),
-        ingest=_ingest_document,
-    )
-
-
-def ingest_xml(
-    xml_bytes: bytes,
-    upload_log: tech.NrdUploadLog,
-    db: Session,
-    deletion_mode: EntityDeletionMode = (
-        EntityDeletionMode.TO_BE_REMOVED
-    ),
-) -> dict[str, int]:
-
-    lock_upload(db)
-
-    return ingest_files(
-        db,
-        upload_log,
-        [(upload_log.filename, xml_bytes)],
-        deletion_mode,
-        is_edb=False,
-    )
-
------
-@staticmethod
-def process_xml_files(
-    xml_files: list[tuple[str, bytes]],
-    attachments: dict[str, bytes] | None,
-    db: Session,
-    force: bool,
-    deletion_mode: EntityDeletionMode = (
-        EntityDeletionMode.TO_BE_REMOVED
-    ),
-    is_edb: bool = False,
-    original_filename: str | None = None,
-) -> list[UploadResponse]:
-
-    try:
-        if not xml_files or (
-            not is_edb and len(xml_files) != 1
-        ):
-            raise invalid(
-                "Expected one XML or one EDB."
-            )
-
-        lock_upload(db)
-
-        if is_edb:
-            results = NrdIngestionService._process_edb(
-                xml_files=xml_files,
-                attachments=attachments,
-                db=db,
-                force=force,
-                deletion_mode=deletion_mode,
-                original_filename=original_filename,
-            )
-
-        else:
-            filename, data = xml_files[0]
-
-            results = [
-                NrdIngestionService._process_one_xml(
-                    db=db,
-                    xml_filename=filename,
-                    xml_bytes=data,
-                    force=force,
-                    deletion_mode=deletion_mode,
-                )
-            ]
-
-        if any(
-            result.is_valid and not result.duplicate
-            for result in results
-        ):
-            increment_nrd_revision(db)
-
-        db.commit()
-
-        return results
-
-    except Exception:
-        db.rollback()
-        raise
------
-def _duplicate(
-    db: Session,
-    digest: str,
-    files: list[tuple[str, bytes]],
-    mode: EntityDeletionMode,
-    force: bool,
-) -> NrdUploadLog | None:
-
-    if not can_skip(files, mode, force):
-        return None
-
-    latest = db.scalar(
-        select(NrdUploadLog)
-        .where(
-            NrdUploadLog.is_valid.is_(True),
-            NrdUploadLog.processed_at.is_not(None),
+        protected.update(
+            model.__table__
+            for model in extra
         )
-        .order_by(NrdUploadLog.id.desc())
-        .limit(1)
-    )
 
-    return (
-        latest
-        if latest is not None
-        and latest.file_hash == digest
-        else None
-    )
-    
+        for item in other.values():
+            models = (
+                item.values()
+                if isinstance(item, Mapping)
+                else [item]
+            )
 
+            protected.update(
+                model.__table__
+                for model in models
+            )
 
+    return protected
