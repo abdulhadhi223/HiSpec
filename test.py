@@ -1,5 +1,3 @@
-"""NRD tests using the project's PostgreSQL db_session and isolated temporary tables."""
-
 from enum import Enum
 from types import SimpleNamespace
 
@@ -25,6 +23,8 @@ from app.services.nrd import nrd_purge as sync
 
 
 class Base(DeclarativeBase):
+    """Define shared IDs and isolate all sample tables in PostgreSQL's temporary schema."""
+
     metadata = MetaData(schema="pg_temp")
     __table_args__ = {"prefixes": ["TEMPORARY"]}
     id = Column(Integer, primary_key=True)
@@ -32,31 +32,43 @@ class Base(DeclarativeBase):
 
 
 class Log(Base):
+    """Represent a valid upload whose history must survive content replacement."""
+
     __tablename__ = "sample_log"
     is_valid = True
 
 
 class State(Base):
+    """Represent application state excluded from the NRD content tables."""
+
     __tablename__ = "sample_state"
 
 
 class Attachment(Base):
+    """Represent a file that a full EDB replacement should clear."""
+
     __tablename__ = "sample_file"
 
 
 class ClassRow(Base):
+    """Represent a radar class that can own EM modes."""
+
     __tablename__ = "sample_radar_class"
     object_id = Column(String(36), unique=True)
     em_modes = relationship("Mode", back_populates="radar_class")
 
 
 class Instance(Base):
+    """Represent a radar instance with its own ObjectId and EM modes."""
+
     __tablename__ = "sample_radar_instance"
     object_id = Column(String(36), unique=True)
     em_modes = relationship("Mode", back_populates="radar_instance")
 
 
 class Mode(Base):
+    """Model an EM mode with radar references and dependent waveforms and histograms."""
+
     __tablename__ = "sample_mode"
     radar_class_id = Column(Integer, ForeignKey(ClassRow.id))
     radar_instance_id = Column(Integer, ForeignKey(Instance.id))
@@ -69,18 +81,24 @@ class Mode(Base):
 
 
 class Wave(Base):
+    """Represent a waveform owned by an EM mode."""
+
     __tablename__ = "sample_wave"
     em_mode_id = Column(Integer, ForeignKey(Mode.id))
     em_mode = relationship(Mode, back_populates="waveforms")
 
 
 class Histogram(Base):
+    """Represent a histogram owned by an EM mode."""
+
     __tablename__ = "sample_histogram"
     em_mode_id = Column(Integer, ForeignKey(Mode.id))
     em_mode = relationship(Mode, back_populates="sp_histograms")
 
 
 class Unit(Base):
+    """Model a tactical unit whose radar reference can trigger a cascading delete."""
+
     __tablename__ = "sample_unit"
     radar = Column(Integer, ForeignKey(Instance.id, ondelete="CASCADE"))
     upload_id = Column(Integer, nullable=True)
@@ -88,6 +106,8 @@ class Unit(Base):
 
 
 class Entry(Base):
+    """Represent an entry whose ObjectId is scoped to a dictionary type."""
+
     __tablename__ = "sample_entry"
     object_id = Column(String(36))
     dictionary_type_id = Column(Integer)
@@ -95,7 +115,11 @@ class Entry(Base):
 
 @pytest.fixture
 def db(db_session, monkeypatch):
-    """All DDL and writes stay inside a savepoint on the test connection."""
+    """Yield a PostgreSQL session seeded with temporary NRD tables.
+
+    Each session commit releases an inner savepoint. Rolling back the outer
+    savepoint at teardown removes the temporary tables and their data.
+    """
     conn = db_session.connection()
     assert conn.dialect.name == "postgresql", "These integration tests require PostgreSQL"
     monkeypatch.setattr(
@@ -150,6 +174,7 @@ def db(db_session, monkeypatch):
 
 
 def ids(db, cls):
+    """Return the model's primary keys in ascending order."""
     return sorted(db.scalars(select(cls.id)))
 
 
@@ -160,15 +185,18 @@ registry = SimpleNamespace(
 
 
 def xml(section, content):
+    """Wrap the supplied content in a namespaced NRD section and return XML bytes."""
     return (f"<Root xmlns='urn:demo'><{section}>{content}</{section}></Root>").encode()
 
 
 def element(tag, key, marked=False):
+    """Build an entity with a direct ObjectId and an optional removal flag."""
     flag = "<ToBeRemoved>TRUE</ToBeRemoved>" if marked else ""
     return f"<{tag}><ObjectId>{key}</ObjectId>{flag}</{tag}>"
 
 
 def tech(values):
+    """Build a technical snapshot with one radar class and the supplied instances."""
     return xml(
         "Technical",
         element("RadarClass", "B") + "".join(element("RadarInstance", x) for x in values),
@@ -176,10 +204,12 @@ def tech(values):
 
 
 def tact(value, marked=False):
+    """Build a tactical snapshot with a single optionally marked unit."""
     return xml("Tactical", element("Unit", value, marked))
 
 
 def edb():
+    """Return dictionary, technical and tactical XML members for a complete EDB."""
     return [
         xml("Dictionaries", "<Names>" + element("Entry", "new") + "</Names>"),
         tech(["X"]),
@@ -188,6 +218,7 @@ def edb():
 
 
 def write_rows(db, changes, group, model, elements, upload_id, dictionary_id=None):
+    """Upsert the entities allowed by the deletion policy and return the write count."""
     count = 0
     for el in changes.rows(group, model, elements, dictionary_id):
         key = sync._field(el, "ObjectId")
@@ -206,6 +237,7 @@ def write_rows(db, changes, group, model, elements, upload_id, dictionary_id=Non
 
 
 def parse(data, log, db, changes):
+    """Ingest sample entities and dictionary entries through the batch change tracker."""
     doc = sync.parse_root(data)
     result = {}
     for section in ("Technical", "Tactical"):
@@ -223,6 +255,11 @@ def parse(data, log, db, changes):
 
 
 def upload(db, docs, mode=Policy.MISSING_RECORD, *, is_edb=False, ingest=parse, uid=3):
+    """Run the selected ingestion policy and return counts by entity type.
+
+    Acquire the upload lock and flush a new log before handing the XML members
+    to the parser. The calling test controls the commit or rollback.
+    """
     sync.lock_upload(db)
     log = Log(id=uid, upload_id=uid)
     db.add(log)
@@ -240,10 +277,12 @@ def upload(db, docs, mode=Policy.MISSING_RECORD, *, is_edb=False, ingest=parse, 
 
 
 def keys(db, cls):
+    """Return sorted ObjectId values for the supplied model."""
     return sorted(db.scalars(select(cls.object_id)))
 
 
 def test_technical_orm_cascade_with_same_id_in_different_tables(db):
+    """Remove a missing radar and its children while preserving same-ID entities."""
     upload(db, [tech(["A", "C"])])
     db.commit()
     assert keys(db, Instance) == ["A", "C"] and db.get(Instance, 97).object_id == "A"
@@ -253,11 +292,13 @@ def test_technical_orm_cascade_with_same_id_in_different_tables(db):
 
 
 def test_empty_type_in_trusted_nonempty_section(db):
+    """Remove all instances when a valid technical snapshot contains only a class."""
     upload(db, [tech([])])
     assert ids(db, Instance) == [] and ids(db, Mode) == [67]
 
 
 def test_tactical_xml_only(db):
+    """Replace imported units while preserving local units and technical data."""
     db.add(Unit(id=12, object_id="local", upload_id=None))
     upload(db, [tact("C")])
     assert keys(db, Unit) == ["C", "local"]
@@ -265,6 +306,7 @@ def test_tactical_xml_only(db):
 
 
 def test_edb_wipes_once_including_unlisted_children(db):
+    """Clear old content once and retain data from every EDB member."""
     counts = upload(db, edb() + [tech(["Z"])], is_edb=True)
     db.commit()
     assert counts["RadarInstance"] == 2
@@ -275,7 +317,10 @@ def test_edb_wipes_once_including_unlisted_children(db):
 
 
 def test_failure_after_truncate_rolls_back_all(db):
+    """Restore the original data and upload history when a later EDB member fails."""
+
     def bad(data, *args, **kwargs):
+        """Fail on the tactical member after earlier members have been processed."""
         if b"Tactical" in data:
             raise RuntimeError("later failure")
         return parse(data, *args, **kwargs)
@@ -288,6 +333,7 @@ def test_failure_after_truncate_rolls_back_all(db):
 
 
 def test_initial_true_markers_then_same_data_deletes(db):
+    """Keep a marked unit on first import and remove it when the file is replayed."""
     sync.purge_nrd_data(db, sync.content_tables(registry, Log.__table__, Entry, Attachment))
     docs = [tact("X", True)]
     upload(db, docs, Policy.TO_BE_REMOVED)
@@ -298,6 +344,7 @@ def test_initial_true_markers_then_same_data_deletes(db):
 
 
 def test_initial_applies_once_across_whole_edb(db):
+    """Keep a marked unit in a later member of the first EDB upload."""
     sync.purge_nrd_data(db, sync.content_tables(registry, Log.__table__, Entry, Attachment))
     docs = edb()[:2] + [tact("X", True)]
     upload(db, docs, Policy.TO_BE_REMOVED, is_edb=True)
@@ -305,6 +352,7 @@ def test_initial_applies_once_across_whole_edb(db):
 
 
 def test_incremental_marked_only(db):
+    """Delete marked instances, retain omitted ones and insert unmarked additions."""
     data = xml(
         "Technical",
         element("RadarInstance", "B", True)
@@ -317,11 +365,13 @@ def test_incremental_marked_only(db):
 
 
 def test_snapshot_ignores_true(db):
+    """Keep a marked unit that is present in a missing-record snapshot."""
     upload(db, [tact("X", True)])
     assert keys(db, Unit) == ["X"]
 
 
 def test_shared_mode_rejected(db):
+    """Reject removal of a mode shared with a retained radar class."""
     db.get(Mode, 66).radar_class_id = 9
     with pytest.raises(InvalidNrdUploadError):
         upload(db, [tech(["A"])])
@@ -342,6 +392,7 @@ def test_shared_mode_rejected(db):
     ],
 )
 def test_invalid_or_incomplete_rejected(db, docs, archive):
+    """Reject invalid snapshots and preserve the previously imported records."""
     with pytest.raises(InvalidNrdUploadError):
         upload(db, docs, is_edb=archive)
     db.rollback()
@@ -349,6 +400,7 @@ def test_invalid_or_incomplete_rejected(db, docs, archive):
 
 
 def test_external_reference_blocks_wipe(db):
+    """Block full replacement when an external table references a content table."""
     db.execute(
         text(
             "CREATE TEMPORARY TABLE pg_temp.independent (unit_id INTEGER REFERENCES pg_temp.sample_unit(id))"
@@ -362,7 +414,10 @@ def test_external_reference_blocks_wipe(db):
 
 
 def test_missing_objects_must_match_db(db):
+    """Reject a snapshot if the parser reports an ObjectId it never stored."""
+
     def skip(data, log, db, changes):
+        """Register an incoming unit without writing it to the database."""
         list(changes.rows("Tactical", Unit, sync.parse_root(data).findall("{*}Tactical/*")))
         return {}
 
@@ -373,17 +428,20 @@ def test_missing_objects_must_match_db(db):
 
 
 def test_explicit_dictionary_scope(db):
+    """Delete the marked entry only from the selected dictionary type."""
     data = xml("Dictionaries", "<Names>" + element("Entry", "B", True) + "</Names>")
     upload(db, [data], Policy.TO_BE_REMOVED)
     assert ids(db, Entry) == [1, 3]
 
 
 def test_upload_log_is_protected(db):
+    """Reject a content registry that includes the upload log."""
     with pytest.raises(InvalidNrdUploadError):
         sync.content_tables(registry, Log.__table__, Log)
 
 
 def test_duplicate_policy():
+    """Allow duplicate skipping only for unforced, unmarked incremental uploads."""
     assert sync.can_skip([("a", tact("X"))], Policy.TO_BE_REMOVED, False)
     assert not sync.can_skip([("a", tact("X", True))], Policy.TO_BE_REMOVED, False)
     assert not sync.can_skip([("a", tact("X"))], Policy.MISSING_RECORD, False)
@@ -391,6 +449,7 @@ def test_duplicate_policy():
 
 
 def test_existing_foreign_key_preserves_tactical(db):
+    """Restore radar instances and waveforms when an external reference blocks deletion."""
     db.execute(
         text(
             "CREATE TEMPORARY TABLE pg_temp.independent (radar_id INTEGER REFERENCES pg_temp.sample_radar_instance(id))"
@@ -405,6 +464,7 @@ def test_existing_foreign_key_preserves_tactical(db):
 
 
 def test_failed_invalid_log_rejected(db):
+    """Reject a full replacement when its upload log records failed validation."""
     log = db.get(Log, 2)
     log.is_valid = False
     with pytest.raises(InvalidNrdUploadError):
@@ -422,11 +482,13 @@ def test_failed_invalid_log_rejected(db):
 
 
 def test_flag_only_deletes_within_its_model(db):
+    """Delete a marked unit while preserving radar records with the same ObjectId."""
     upload(db, [tact("B", True)], Policy.TO_BE_REMOVED)
     assert ids(db, Unit) == [] and ids(db, Instance) == [97, 98] and ids(db, ClassRow) == [9]
 
 
 def test_other_section_db_cascade_blocked(db):
+    """Prevent a technical deletion from cascading into a tactical unit."""
     db.get(Unit, 4).radar = 98
     db.commit()
     with pytest.raises(InvalidNrdUploadError):
@@ -436,16 +498,22 @@ def test_other_section_db_cascade_blocked(db):
 
 
 class Weapon(Base):
+    """Represent a parent that may be referenced by multiple link types."""
+
     __tablename__ = "sample_weapon"
     object_id = Column(String(64), unique=True)
 
 
 class Flag(Enum):
+    """Represent the two removal values stored by enum-backed links."""
+
     TRUE = "TRUE"
     FALSE = "FALSE"
 
 
 class EquipmentLink(Base):
+    """Model an equipment link with an enum removal flag."""
+
     __tablename__ = "sample_equipment_link"
     object_id = Column(String(128), unique=True)
     source_id = Column(String)
@@ -456,6 +524,8 @@ class EquipmentLink(Base):
 
 
 class PlatformLink(Base):
+    """Model a platform link with a nullable Boolean removal flag."""
+
     __tablename__ = "sample_platform_link"
     object_id = Column(String(128), unique=True)
     source_id = Column(String)
@@ -466,6 +536,8 @@ class PlatformLink(Base):
 
 
 class AlternateLink(Base):
+    """Represent a link whose endpoint fields need an explicit mapping."""
+
     __tablename__ = "sample_alternate_link"
     left_key = Column(String)
     right_key = Column(String)
@@ -473,6 +545,7 @@ class AlternateLink(Base):
 
 @pytest.fixture
 def linked(db, monkeypatch):
+    """Register both technical link models and seed two weapon systems."""
     monkeypatch.setitem(registry.technical, "WeaponSystem", Weapon)
     monkeypatch.setitem(registry.technical["TechnicalRelations"], "LinkWSEquipment", EquipmentLink)
     monkeypatch.setitem(registry.technical["TechnicalRelations"], "LinkWSPlatform", PlatformLink)
@@ -482,6 +555,7 @@ def linked(db, monkeypatch):
 
 
 def marked_weapons():
+    """Build a batch that marks two existing parents and adds a third."""
     return xml(
         "Technical",
         element("WeaponSystem", "W1", True)
@@ -491,6 +565,7 @@ def marked_weapons():
 
 
 def link_xml(end="Source", flag="FALSE", kind="WeaponSystem", key="W1"):
+    """Build an equipment link with the selected entity at either endpoint."""
     other = "Source" if end == "Destination" else "Destination"
     return xml(
         "Technical",
@@ -503,6 +578,7 @@ def link_xml(end="Source", flag="FALSE", kind="WeaponSystem", key="W1"):
 
 
 def test_block_one_parent_keep_links_and_continue(linked, caplog):
+    """Warn once for a linked parent and continue processing unrelated entities."""
     linked.add_all(
         [
             EquipmentLink(
@@ -538,6 +614,7 @@ def test_block_one_parent_keep_links_and_continue(linked, caplog):
 @pytest.mark.parametrize("end", ["Source", "Destination"])
 @pytest.mark.parametrize("order", [True, False])
 def test_xml_link_in_another_edb_member(linked, caplog, end, order):
+    """Protect either endpoint across EDB members regardless of file order."""
     docs = [marked_weapons(), link_xml(end=end)]
     upload(linked, docs if order else docs[::-1], Policy.TO_BE_REMOVED, is_edb=True)
     assert keys(linked, Weapon) == ["W1", "W3"]
@@ -545,6 +622,7 @@ def test_xml_link_in_another_edb_member(linked, caplog, end, order):
 
 
 def test_parent_and_active_link_in_same_member(linked, caplog):
+    """Keep a marked parent when the same XML contains an active reference."""
     data = marked_weapons().replace(
         b"</Technical>", link_xml().split(b"<Technical>")[1].split(b"</Root>")[0]
     )
@@ -554,6 +632,7 @@ def test_parent_and_active_link_in_same_member(linked, caplog):
 
 @pytest.mark.parametrize("flag", [None, False])
 def test_retained_destination_in_database(linked, flag):
+    """Protect a destination when its stored link has a false or null removal flag."""
     linked.add(
         PlatformLink(
             upload_id=1, to_be_removed=flag, destination_class="WeaponSystem", destination_id="W1"
@@ -564,6 +643,7 @@ def test_retained_destination_in_database(linked, flag):
 
 
 def test_different_class_same_id_does_not_block(linked, caplog):
+    """Ignore references to a different entity class with the same ObjectId."""
     linked.add(PlatformLink(upload_id=2, source_class="Unit", source_id="W1", to_be_removed=False))
     upload(
         linked,
@@ -575,6 +655,7 @@ def test_different_class_same_id_does_not_block(linked, caplog):
 
 
 def test_all_links_inactive(linked):
+    """Remove a marked link and its parent when no active reference remains."""
     linked.add(
         EquipmentLink(
             object_id="L1",
@@ -590,7 +671,10 @@ def test_all_links_inactive(linked):
 
 
 def test_new_link_upsert_visible_after_flush(linked):
+    """Protect a parent referenced by a link added during the current upload."""
+
     def insert_then_parse(data, log, db, changes):
+        """Stage an active link after parsing to exercise the pre-deletion flush."""
         counts = parse(data, log, db, changes)
         db.add(
             EquipmentLink(
@@ -607,6 +691,7 @@ def test_new_link_upsert_visible_after_flush(linked):
 
 
 def test_link_cleared_before_parent_check(linked):
+    """Allow parent deletion once the last stored link has been removed."""
     linked.add(
         PlatformLink(
             upload_id=1, destination_id="W1", destination_class="WeaponSystem", to_be_removed=False
@@ -615,6 +700,7 @@ def test_link_cleared_before_parent_check(linked):
     linked.commit()
 
     def remove_then_parse(data, log, db, changes):
+        """Schedule removal of the stored platform link after parsing the parent."""
         counts = parse(data, log, db, changes)
         db.delete(db.scalar(select(PlatformLink)))
         return counts
@@ -624,6 +710,7 @@ def test_link_cleared_before_parent_check(linked):
 
 
 def test_cross_section_preserves_owned_children(linked, monkeypatch, caplog):
+    """Keep a radar and its waveforms when a tactical link references it."""
     monkeypatch.setitem(registry.tactical["TacticalRelations"], "AdditionalLink", PlatformLink)
     monkeypatch.delitem(registry.technical["TechnicalRelations"], "LinkWSPlatform")
     linked.add(
@@ -635,6 +722,7 @@ def test_cross_section_preserves_owned_children(linked, monkeypatch, caplog):
 
 
 def test_undocumented_layout_protects_until_configured(linked, monkeypatch, caplog):
+    """Keep all parents until an explicit mapping identifies the referenced parent."""
     monkeypatch.setitem(registry.tactical["TacticalRelations"], "AltLink", AlternateLink)
     linked.add(AlternateLink(upload_id=1, left_key="W1", right_key="P1"))
     upload(linked, [marked_weapons()], Policy.TO_BE_REMOVED)
@@ -649,6 +737,7 @@ def test_undocumented_layout_protects_until_configured(linked, monkeypatch, capl
 
 
 def test_other_active_link_protects_parent(linked, caplog):
+    """Keep the parent when a different active link remains in the database."""
     linked.add(
         EquipmentLink(
             object_id="L2",
@@ -664,6 +753,7 @@ def test_other_active_link_protects_parent(linked, caplog):
 
 
 def test_true_marker_and_one_active_link_keeps_parent(linked, caplog):
+    """Protect the parent when an active copy of the same link names it as destination."""
     docs = [link_xml(flag="TRUE"), marked_weapons(), link_xml(end="Destination")]
     upload(linked, docs, Policy.TO_BE_REMOVED, is_edb=True)
     assert keys(linked, Weapon) == ["W1", "W3"]
@@ -671,6 +761,7 @@ def test_true_marker_and_one_active_link_keeps_parent(linked, caplog):
 
 
 def test_numeric_fk_does_not_match_text_id(linked, monkeypatch, caplog):
+    """Keep all candidates and warn when a numeric endpoint cannot resolve text IDs."""
     monkeypatch.setitem(PlatformLink.__table__.info, "nrd_link_fields", {"source_id": "id"})
     linked.add(PlatformLink(source_id="W1", upload_id=1, to_be_removed=False))
     upload(linked, [marked_weapons()], Policy.TO_BE_REMOVED)
@@ -680,6 +771,8 @@ def test_numeric_fk_does_not_match_text_id(linked, monkeypatch, caplog):
 
 # Nested rows can have logical parent keys without an ORM ownership edge.
 class SampleHistoricLocation(Base):
+    """Model a nested location with a logical parent and no ORM ownership edge."""
+
     __tablename__ = "sample_historic_location"
     object_id = Column(String(80), unique=True)
     parent_id = Column(Integer)
@@ -687,6 +780,7 @@ class SampleHistoricLocation(Base):
 
 
 def _edb_with_locations(*keys):
+    """Add the supplied historic location IDs to the tactical member of an EDB."""
     docs = edb()
     children = "".join(
         f"<HistoricLocation><ObjectId>{key}</ObjectId></HistoricLocation>" for key in keys
@@ -696,6 +790,7 @@ def _edb_with_locations(*keys):
 
 
 def _parse_locations(data, log, db, changes):
+    """Ingest the sample data and insert nested locations for a fixed parent."""
     result = parse(data, log, db, changes)
     for item in sync.parse_root(data).iter("{*}HistoricLocation"):
         db.add(
@@ -711,12 +806,14 @@ def _parse_locations(data, log, db, changes):
 
 
 def test_disconnected_child_registration(db, monkeypatch):
+    """Show that registering a nested table prevents stale IDs on repeated imports."""
     db.add(SampleHistoricLocation(object_id="same", parent_id=5, upload_id=1, parent_type="unit"))
     db.commit()
     table = SampleHistoricLocation.__table__
     assert table not in sync.content_tables(registry, Log.__table__, Entry, Attachment)
 
     def verify_stale_child(data, log, db, changes):
+        """Confirm the unregistered location survived the purge before reinsertion."""
         assert db.scalar(select(table.c.upload_id).where(table.c.object_id == "same")) == 1
         return _parse_locations(data, log, db, changes)
 
@@ -735,12 +832,14 @@ def test_disconnected_child_registration(db, monkeypatch):
 
 
 def test_location_rollback_after_parser_double_insert(db, monkeypatch):
+    """Verify rollback restores the previous location after a duplicate insert."""
     table = SampleHistoricLocation.__table__
     monkeypatch.setitem(table.info, "nrd_content", True)
     db.add(SampleHistoricLocation(object_id="same", parent_id=5, upload_id=1, parent_type="unit"))
     db.commit()
 
     def twice(data, log, db, changes):
+        """Process the location-bearing member twice to trigger a unique constraint."""
         result = _parse_locations(data, log, db, changes)
         if b"HistoricLocation" in data:
             _parse_locations(data, log, db, changes)
@@ -755,6 +854,7 @@ def test_location_rollback_after_parser_double_insert(db, monkeypatch):
 
 # Simulate the existing XML handler upserting both active and marked relation rows.
 def _read_with_relations(data, log, db, changes):
+    """Simulate a parser that upserts every relation passed to it."""
     counts = parse(data, log, db, changes)
     root = sync.parse_root(data)
     for name, group in (
@@ -785,6 +885,7 @@ def _read_with_relations(data, log, db, changes):
 
 
 def _relation(tag, oid, source, flag, kind="WeaponSystem"):
+    """Build a link with its own ObjectId, source, destination and removal flag."""
     return (
         f"<{tag}><ObjectId><![CDATA[{oid}]]></ObjectId>"
         f"<ToBeRemoved><![CDATA[{flag}]]></ToBeRemoved>"
@@ -794,6 +895,7 @@ def _relation(tag, oid, source, flag, kind="WeaponSystem"):
 
 
 def _weapon_doc(*links, include_parent=True):
+    """Wrap technical links with an optional marked weapon system."""
     parent = element("WeaponSystem", "W1", True) if include_parent else ""
     return xml(
         "Technical", parent + "<TechnicalRelations>" + "".join(links) + "</TechnicalRelations>"
@@ -801,12 +903,14 @@ def _weapon_doc(*links, include_parent=True):
 
 
 def _explicit(db, *docs, uid=3, ingest=_read_with_relations):
+    """Ingest one XML or several EDB members in explicit removal mode."""
     return upload(
         db, list(docs), Policy.TO_BE_REMOVED, is_edb=len(docs) > 1, ingest=ingest, uid=uid
     )
 
 
 def _seed_links(db, marked=False):
+    """Give each weapon an equipment link and a platform link for deletion tests."""
     db.add_all(
         [
             EquipmentLink(
@@ -843,6 +947,7 @@ def _seed_links(db, marked=False):
 
 
 def _both_marked():
+    """Mark the first weapon and both of its links for removal."""
     return _weapon_doc(
         _relation("LinkWSEquipment", "E1", "W1", "TRUE"),
         _relation("LinkWSPlatform", "P1", "W1", "TRUE"),
@@ -850,6 +955,7 @@ def _both_marked():
 
 
 def test_remove_two_marked_links_and_parent(linked):
+    """Delete both marked links and their parent while preserving the other weapon."""
     _seed_links(linked)
     counts = _explicit(linked, _both_marked())
     linked.commit()
@@ -860,6 +966,7 @@ def test_remove_two_marked_links_and_parent(linked):
 
 
 def test_replay_deletes_already_flagged_orphans(linked):
+    """Remove flagged orphan links and keep repeated cleanup safe."""
     _seed_links(linked, marked=True)
     linked.delete(linked.scalar(select(Weapon).where(Weapon.object_id == "W1")))
     linked.commit()
@@ -873,6 +980,7 @@ def test_replay_deletes_already_flagged_orphans(linked):
 
 @pytest.mark.parametrize("include_live", [True, False])
 def test_remove_one_link_keep_other_and_parent(linked, caplog, include_live):
+    """Delete only the marked link and retain the parent while another link is live."""
     _seed_links(linked)
     parts = [_relation("LinkWSEquipment", "E1", "W1", "TRUE")]
     if include_live:
@@ -886,6 +994,7 @@ def test_remove_one_link_keep_other_and_parent(linked, caplog, include_live):
 
 
 def test_link_only_no_endpoint_wide_delete(linked):
+    """Delete only the named link even when another marked link shares its source."""
     _seed_links(linked)
     linked.add(
         EquipmentLink(
@@ -906,6 +1015,7 @@ def test_link_only_no_endpoint_wide_delete(linked):
 
 
 def test_first_upload_preserves_link_then_replay_removes(linked):
+    """Keep marked links and their parent on first import, then remove them on replay."""
     sync.purge_nrd_data(linked, sync.content_tables(registry, Log.__table__, Entry, Attachment))
     _explicit(linked, _both_marked())
     linked.commit()
@@ -919,10 +1029,12 @@ def test_first_upload_preserves_link_then_replay_removes(linked):
 
 
 def test_link_and_parent_removals_roll_back_together(linked, monkeypatch):
+    """Restore both links and their parent if the transaction fails after deletion."""
     _seed_links(linked)
     original = sync._remove_targets
 
     def fail_after_parent(db, targets, upload_id, protected):
+        """Confirm the links and parent are gone before forcing a rollback."""
         original(db, targets, upload_id, protected)
         assert keys(db, EquipmentLink) == ["E2"] and keys(db, PlatformLink) == ["P2"]
         assert keys(db, Weapon) == ["W2"]
@@ -940,6 +1052,7 @@ def test_link_and_parent_removals_roll_back_together(linked, monkeypatch):
 
 
 def test_two_sections_same_id_remove_only_requested_model(linked, monkeypatch):
+    """Delete a tactical link while preserving a technical link with the same ID."""
     monkeypatch.setitem(registry.tactical["TacticalRelations"], "LinkUnit", PlatformLink)
     monkeypatch.delitem(registry.technical["TechnicalRelations"], "LinkWSPlatform")
     linked.add_all(
@@ -977,6 +1090,7 @@ def test_two_sections_same_id_remove_only_requested_model(linked, monkeypatch):
 
 @pytest.mark.parametrize("order", [True, False])
 def test_active_copy_of_same_link_in_another_member_wins(linked, order, caplog):
+    """Prefer the active copy of a link across EDB members in either order."""
     _seed_links(linked)
     docs = [
         _both_marked(),
@@ -994,6 +1108,7 @@ def test_active_copy_of_same_link_in_another_member_wins(linked, order, caplog):
 
 @pytest.mark.parametrize("tag,oid", [("Unknown", "E1"), ("LinkWSEquipment", "")])
 def test_invalid_relation_marker_aborts(linked, tag, oid):
+    """Reject a marked link with an unknown type or missing ObjectId."""
     _seed_links(linked)
     with pytest.raises(InvalidNrdUploadError):
         _explicit(linked, _weapon_doc(_relation(tag, oid, "W1", "TRUE")))
@@ -1003,6 +1118,7 @@ def test_invalid_relation_marker_aborts(linked, tag, oid):
 
 
 def test_missing_record_link_policy_unchanged(linked):
+    """Keep a marked parent and link when both appear in a replacement snapshot."""
     doc = _weapon_doc(_relation("LinkWSEquipment", "E1", "W1", "TRUE"))
     upload(linked, [doc], Policy.MISSING_RECORD, ingest=_read_with_relations)
     assert keys(linked, Weapon) == ["W1"] and keys(linked, EquipmentLink) == ["E1"]
@@ -1010,6 +1126,7 @@ def test_missing_record_link_policy_unchanged(linked):
 
 @pytest.mark.parametrize("order", [True, False])
 def test_marked_links_in_separate_member(linked, order):
+    """Remove a parent and its marked links from separate members in either order."""
     _seed_links(linked)
     parent = xml("Technical", element("WeaponSystem", "W1", True))
     links = _weapon_doc(
@@ -1025,6 +1142,7 @@ def test_marked_links_in_separate_member(linked, order):
 
 
 def test_unseen_marked_links_are_never_inserted(linked):
+    """Skip unknown marked links without preventing removal of an unlinked parent."""
     _explicit(linked, _both_marked())
     linked.commit()
     assert keys(linked, Weapon) == ["W2"]
@@ -1032,6 +1150,7 @@ def test_unseen_marked_links_are_never_inserted(linked):
 
 
 def test_registry_deduplicates_models_and_includes_owned_children(db):
+    """Include owned child tables and exclude upload history and state."""
     tables = sync.content_tables(registry, Log.__table__, Instance, Instance)
     assert {Instance.__table__, Mode.__table__, Wave.__table__, Histogram.__table__} <= tables
     assert Log.__table__ not in tables
@@ -1049,12 +1168,14 @@ def test_registry_deduplicates_models_and_includes_owned_children(db):
     ],
 )
 def test_reject_invalid_standalone_scope(data):
+    """Reject standalone XML that fails to identify one valid replacement section."""
     with pytest.raises(InvalidNrdUploadError) as error:
         sync.check_snapshot([("standalone.xml", data)], registry, False)
     assert error.value.status_code == 422
 
 
 def test_snapshot_complete_across_members():
+    """Recognize a complete EDB when the required sections span three files."""
     files = list(zip(("dict.xml", "tech.xml", "tact.xml"), edb(), strict=True))
     assert sync.check_snapshot(files, registry, True) == {"Dictionaries", "Technical", "Tactical"}
 
@@ -1064,6 +1185,7 @@ def test_snapshot_complete_across_members():
     [("Technical", "SeaSurfacePlatformClass"), ("Tactical", "Unit"), ("Tactical", "Network")],
 )
 def test_direct_object_id_required(section, tag):
+    """Reject an entity whose only ObjectId belongs to a nested child."""
     el = sync.parse_root(
         f"<{tag}><Name>A</Name><Nested><ObjectId>X</ObjectId></Nested></{tag}>".encode()
     )
@@ -1075,11 +1197,13 @@ def test_direct_object_id_required(section, tag):
 
 
 def test_reject_implicit_dictionary_scope():
+    """Require a dictionary type ID before collecting dictionary entry IDs."""
     with pytest.raises(InvalidNrdUploadError):
         list(sync.Changes(Policy.TO_BE_REMOVED).rows("Dictionaries", Entry, []))
 
 
 def test_cannot_delete_a_protected_row(db):
+    """Reject a pending deletion from a protected table and restore the row."""
     db.delete(db.get(Unit, 4))
     with pytest.raises(InvalidNrdUploadError):
         sync._protect_references(db, {Unit.__table__})
@@ -1088,6 +1212,7 @@ def test_cannot_delete_a_protected_row(db):
 
 
 def test_reject_entity_updated_and_removed_in_one_upload(db):
+    """Roll back an upload that both updates and removes the same unit."""
     data = xml("Tactical", element("Unit", "B") + element("Unit", "B", True))
     with pytest.raises(InvalidNrdUploadError):
         upload(db, [data], Policy.TO_BE_REMOVED)
@@ -1096,6 +1221,7 @@ def test_reject_entity_updated_and_removed_in_one_upload(db):
 
 
 def test_db_link_flag_and_destination_filter(linked):
+    """Return the active destination and ignore the marked source in stored links."""
     linked.add_all(
         [
             EquipmentLink(
@@ -1121,6 +1247,7 @@ def test_db_link_flag_and_destination_filter(linked):
 
 
 def test_xml_checks_both_endpoints_and_ignores_inactive():
+    """Return both endpoints of the active XML link and skip the marked link."""
     files = [
         (
             "links.xml",
@@ -1137,12 +1264,14 @@ def test_xml_checks_both_endpoints_and_ignores_inactive():
 
 
 def test_unusable_relation_mapping_is_rejected():
+    """Reject a marked relation when its registry entry lacks a model mapping."""
     bad = SimpleNamespace(technical={"TechnicalRelations": None}, tactical={})
     with pytest.raises(InvalidNrdUploadError):
         sync._LinkRemovals().prepare(_both_marked(), bad)
 
 
 def test_marked_link_in_protected_table_causes_rollback(linked):
+    """Reject deletion of a marked link from a protected table and retain the links."""
     _seed_links(linked)
     removals = sync._LinkRemovals()
     removals.prepare(_weapon_doc(_relation("LinkWSEquipment", "E1", "W1", "TRUE")), registry)
@@ -1153,7 +1282,10 @@ def test_marked_link_in_protected_table_causes_rollback(linked):
 
 
 def test_parser_skips_required_section(db):
+    """Reject a snapshot when the parser omits its required section."""
+
     def no_section(data, log, session, changes):
+        """Simulate a parser that records no sections or ingestion counts."""
         return {}
 
     with pytest.raises(InvalidNrdUploadError):
@@ -1163,8 +1295,10 @@ def test_parser_skips_required_section(db):
 
 
 def test_malformed_xml_fails_before_object_id_validation():
+    """Preserve the XML syntax error as the cause of a malformed upload."""
     with pytest.raises(InvalidNrdUploadError) as exc:
         sync.parse_root(b"<ROOT><Technical><Entity></Technical></ROOT>")
     assert exc.value.status_code == 422
     assert exc.value.detail == "Invalid NRD XML."
     assert isinstance(exc.value.__cause__, etree.XMLSyntaxError)
+
